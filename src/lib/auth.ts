@@ -1,4 +1,5 @@
-import { supabase } from '../lib/supabase';
+import { supabase } from './supabase';
+import { createCharacter } from './character';
 
 export interface AuthResult {
   userId: string | null;
@@ -28,8 +29,8 @@ export async function getSession() {
   return { user: data.session?.user ?? null, error: null };
 }
 
-export async function onAuthStateChange(callback: (user: any) => void) {
-  const { data } = supabase.auth.onAuthStateChange((event, session) => {
+export function onAuthStateChange(callback: (user: any) => void) {
+  const { data } = supabase.auth.onAuthStateChange((_event, session) => {
     callback(session?.user ?? null);
   });
   return data?.subscription;
@@ -54,6 +55,9 @@ export async function ensureCharacter(userId: string): Promise<void> {
     intelligence: 10,
     skill_points: 0,
   });
+
+  // Also create locally for offline-first operation
+  await createCharacter(userId);
 
   if (error) console.error('[auth] ensureCharacter failed:', error.message);
 }
