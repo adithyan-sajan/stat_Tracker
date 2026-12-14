@@ -79,6 +79,20 @@ create table if not exists skills (
   created_at timestamptz default now()
 );
 
+-- Indexes on foreign keys (per Supabase Postgres best practices)
+create index if not exists idx_profiles_email on profiles(email);
+create index if not exists idx_characters_user_id on characters(user_id);
+create index if not exists idx_quests_user_id on quests(user_id);
+create index if not exists idx_quests_user_id_type on quests(user_id, type);
+create index if not exists idx_quest_log_user_id on quest_log(user_id);
+create index if not exists idx_quest_log_quest_id on quest_log(quest_id);
+create index if not exists idx_skills_user_id on skills(user_id);
+
+-- Expose tables to Supabase Data API (anon/authenticated roles) alongside RLS
+grant usage on schema public to anon, authenticated;
+grant select on all tables in schema public to anon, authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+
 -- RLS: users can only read/write their own rows
 alter table profiles enable row level security;
 alter table characters enable row level security;
