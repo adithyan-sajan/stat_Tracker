@@ -14,6 +14,11 @@ function App() {
 
   useEffect(() => {
     ;(async () => {
+      // Handle OAuth redirect callback (e.g. /auth/callback?code=...)
+      if (window.location.pathname === '/auth/callback') {
+        window.history.replaceState({}, '', '/')
+      }
+
       const { user: u, error } = await getSession()
       setUser(u ?? null)
       setLoading(false)
