@@ -1,88 +1,221 @@
-import { dbRun, dbAll } from './db';
+import { supabase } from './supabase';
+import { 
+  calculateDerivedStats, 
+  getRankForLevel, 
+  XP_PER_LEVEL,
+  calculateHP,
+  calculateMP,
+  calculateDodge,
+  calculateCrit,
+  calculateSpeed
+} from './constants';
 
-export const XP_PER_LEVEL = 1000; // single tuning knob: level N needs N * XP_PER_LEVEL
+/**
+ * Get character for a user
+ */
+export async function getCharacter(userId: string): Promise<any> {
+  const { data, error } = await supabase
+    .from('characters')
+    .select('*')
+    .eq('user_id', userId)
+    .single();
 
-export interface Character {
-  id: string;
-  user_id: string;
-  name: string;
-  level: number;
-  xp: number;
-  strength: number;
-  agility: number;
-  intelligence: number;
-  skill_points: number;
-  updated_at: string;
-}
+  if (error || !data) return null;
 
-export async function getCharacter(userId: string): Promise<Character | null> {
-  const rows = await dbAll('select * from characters where user_id = ?', [userId]);
-  if (rows.length === 0) return null;
-  const r = rows[0];
+  // Calculate derived stats
+  const derived = calculateDerivedStats({
+    level: data.level,
+    strength: data.strength,
+    agility: data.agility,
+    intelligence: data.intelligence,
+  });
+
   return {
-    id: r.id,
-    user_id: r.user_id,
-    name: r.name,
-    level: r.level,
-    xp: r.xp,
-    strength: r.strength,
-    agility: r.agility,
-    intelligence: r.intelligence,
-    skill_points: r.skill_points,
-    updated_at: r.updated_at,
+    ...data,
+    ...derived,
   };
 }
 
-/** Award XP and stat deltas. Handles level-ups and grants +1 skill point per level. */
-export async function awardXP(
-  userId: string,
-  xpGain: number,
-  statDeltas: Record<string, number>
-): Promise<void> {
-  const char = await getCharacter(userId);
-  if (!char) return;
+/**
+ * Create a new character for a user
+ */
+export async function createCharacter(userId: string): Promise<any> {
+  const derived = calculateDerivedStats({
+    level: 1,
+    strength: 10,
+    agility: 10,
+    intelligence: 10,
+  });
 
-  let newXp = char.xp + xpGain;
-  let newLevel = char.level;
-  let newSkillPoints = char.skill_points;
+  const { data, error } = await supabase
+    .from('characters')
+    .insert({
+      user_id: userId,
+      name: 'Hunter',
+      level: 1,
+      xp: 0,
+      strength: 10,
+      agility: 10,
+      intelligence: 10,
+      skill_points: 0,
+      rank: 'E',
+      hp: derived.hp,
+      mp: derived.mp,
+      dodge: derived.dodge,
+      crit: derived.crit,
+      speed: derived.speed,
+    })
+    .select()
+    .single();
 
-  // Level up while XP meets threshold
-  while (newXp >= newLevel * XP_PER_LEVEL) {
-    newLevel += 1;
-    newSkillPoints += 1;
-  }
+  if (error) throw new Error(`Failed to create character: ${error.message}`);
 
-  const newStrength = char.strength + (statDeltas.strength || 0);
-  const newAgility = char.agility + (statDeltas.agility || 0);
-  const newIntelligence = char.intelligence + (statDeltas.intelligence || 0);
-  const now = new Date().toISOString();
-
-  await dbRun(
-    `update characters set
-      xp = ?, level = ?, strength = ?, agility = ?, intelligence = ?,
-      skill_points = ?, updated_at = ?
-    where user_id = ?`,
-    [newXp, newLevel, newStrength, newAgility, newIntelligence, newSkillPoints, now, userId]
-  );
-
-  // Enqueue character update for sync
-  await dbRun(
-    `insert into sync_queue (id, operation, table, record_id, payload, sync_status, attempts)
-     values (?, 'update', 'characters', ?, ?, 'pending', 0)
-     on conflict(id) do nothing`,
-    [crypto.randomUUID(), userId, JSON.stringify({ xp: newXp, level: newLevel, strength: newStrength, agility: newAgility, intelligence: newIntelligence, skill_points: newSkillPoints, updated_at: now })]
-  );
+  return {
+    ...data,
+    ...derived,
+  };
 }
 
-export async function createCharacter(
-  userId: string,
-  name: string = 'Hunter'
-): Promise<void> {
-  const now = new Date().toISOString();
-  const id = crypto.randomUUID();
-  await dbRun(
-    `insert into characters (id, user_id, name, level, xp, strength, agility, intelligence, skill_points, updated_at)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, userId, name, 1, 0, 10, 10, 10, 0, now]
-  );
+/**
+ * Add XP and handle level up
+ */
+export async function addXP(userId: string, xpGain: number): Promise<any> {
+  const { data: character, error } = await supabase
+    .from('characters')
+    .select('*')
+    .eq('user_id', userId)
+    .single();
+
+  if (error || !character) throw new Error('Character not found');
+
+  let newXP = character.xp + xpGain;
+  let newLevel = character.level;
+  let skillPointsGained = 0;
+
+  // Check for level ups
+  while (newXP >= (newLevel + 1) * 1000) { // XP_PER_LEVEL = 1000
+    newLevel++;
+    skillPointsGained++;
+  }
+
+  const newSkillPoints = character.skill_points + skillPointsGained;
+  const newRank = getRankForLevel(newLevel);
+  const derived = calculateDerivedStats({
+    level: newLevel,
+    strength: character.strength,
+    agility: character.agility,
+    intelligence: character.intelligence,
+  });
+
+  const { data: updateData, error: updateError } = await supabase
+    .from('characters')
+    .update({
+      xp: newXP,
+      level: newLevel,
+      skill_points: newSkillPoints,
+      rank: newRank,
+      hp: derived.hp,
+      mp: derived.mp,
+      dodge: derived.dodge,
+      crit: derived.crit,
+      speed: derived.speed,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .select()
+    .single();
+
+  if (updateError) throw new Error(`Failed to add XP: ${updateError.message}`);
+
+  return {
+    ...data,
+    ...derived,
+    leveledUp: skillPointsGained > 0,
+    skillPointsGained,
+  };
+}
+
+/**
+ * Add stat points (from quest completion)
+ */
+export async function addStat(userId: string, stat: 'strength' | 'agility' | 'intelligence', amount: number): Promise<any> {
+  const { data: character, error } = await supabase
+    .from('characters')
+    .select('*')
+    .eq('user_id', userId)
+    .single();
+
+  if (error || !character) throw new Error('Character not found');
+
+  const newStatValue = character[stat] + amount;
+  const derived = calculateDerivedStats({
+    level: character.level,
+    strength: stat === 'strength' ? newStatValue : character.strength,
+    agility: stat === 'agility' ? newStatValue : character.agility,
+    intelligence: stat === 'intelligence' ? newStatValue : character.intelligence,
+  });
+
+  const { data: updateData, error: updateError } = await supabase
+    .from('characters')
+    .update({
+      [stat]: newStatValue,
+      hp: derived.hp,
+      mp: derived.mp,
+      dodge: derived.dodge,
+      crit: derived.crit,
+      speed: derived.speed,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .select()
+    .single();
+
+  if (updateError) throw new Error(`Failed to add stat: ${updateError.message}`);
+
+  return {
+    ...data,
+    ...derived,
+  };
+}
+
+/**
+ * Check and update rank based on level
+ */
+export function checkRankUp(character: { level: number; rank: string }): { rank: string; changed: boolean } {
+  const newRank = getRankForLevel(character.level);
+  return {
+    rank: newRank,
+    changed: newRank !== character.rank,
+  };
+}
+
+/**
+ * Spend skill points
+ */
+export async function spendSkillPoints(userId: string, amount: number): Promise<any> {
+  const { data: character, error } = await supabase
+    .from('characters')
+    .select('skill_points')
+    .eq('user_id', userId)
+    .single();
+
+  if (error || !character) throw new Error('Character not found');
+
+  if (character.skill_points < amount) {
+    throw new Error('Not enough skill points');
+  }
+
+  const { data: updateData, error: updateError } = await supabase
+    .from('characters')
+    .update({
+      skill_points: character.skill_points - amount,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .select()
+    .single();
+
+  if (updateError) throw new Error(`Failed to spend skill points: ${updateError.message}`);
+
+  return data;
 }

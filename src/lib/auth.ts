@@ -1,63 +1,65 @@
 import { supabase } from './supabase';
-import { createCharacter } from './character';
+import { createCharacter, getCharacter } from './character';
+import { getActiveQuests } from './quests';
 
-export interface AuthResult {
-  userId: string | null;
-  error: string | null;
-}
-
-export async function signInWithGoogle(): Promise<AuthResult> {
+/**
+ * Sign in with Google OAuth
+ */
+export async function signInWithGoogle(): Promise<{ error: string | null }> {
   const { error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo: `${window.location.origin}/auth/callback`,
     },
   });
-  if (error) return { userId: null, error: error.message };
-  return { userId: null, error: null }; // OAuth redirect; userId available on callback
+  return { error: error?.message ?? null };
 }
 
-export async function signOut(): Promise<AuthResult> {
+/**
+ * Sign out the current user
+ */
+export async function signOut(): Promise<{ error: string | null }> {
   const { error } = await supabase.auth.signOut();
-  if (error) return { userId: null, error: error.message };
-  return { userId: null, error: null };
+  return { error: error?.message ?? null };
 }
 
-export async function getSession() {
+/**
+ * Get the current session
+ */
+export async function getSession(): Promise<{ user: { id: string; email: string } | null; error: string | null }> {
   const { data, error } = await supabase.auth.getSession();
   if (error) return { user: null, error: error.message };
-  return { user: data.session?.user ?? null, error: null };
+  if (!data.session?.user) return { user: null, error: null };
+  return {
+    user: { id: data.session.user.id, email: data.session.user.email ?? '' },
+    error: null,
+  };
 }
 
-export function onAuthStateChange(callback: (user: any) => void) {
+/**
+ * Subscribe to auth state changes
+ */
+export function onAuthStateChange(callback: (user: { id: string; email: string } | null) => void) {
   const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-    callback(session?.user ?? null);
+    callback(session?.user ? { id: session.user.id, email: session.user.email ?? '' } : null);
   });
   return data?.subscription;
 }
 
-export async function ensureCharacter(userId: string): Promise<void> {
+/**
+ * Ensure a character exists for the user, creating one if needed
+ */
+export async function ensureCharacter(userId: string): Promise<any> {
+  // Try to get existing character
   const { data: existing } = await supabase
     .from('characters')
-    .select('id')
+    .select('*')
     .eq('user_id', userId)
     .single();
 
-  if (existing) return;
+  if (existing) return existing;
 
-  const { error } = await supabase.from('characters').insert({
-    user_id: userId,
-    name: 'Hunter',
-    level: 1,
-    xp: 0,
-    strength: 10,
-    agility: 10,
-    intelligence: 10,
-    skill_points: 0,
-  });
-
-  // Also create locally for offline-first operation
-  await createCharacter(userId);
-
-  if (error) console.error('[auth] ensureCharacter failed:', error.message);
+  // Create new character
+  const character = await createCharacter(userId);
+  return character;
 }
