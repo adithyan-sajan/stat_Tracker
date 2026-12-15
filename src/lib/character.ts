@@ -2,12 +2,7 @@ import { supabase } from './supabase';
 import { 
   calculateDerivedStats, 
   getRankForLevel, 
-  XP_PER_LEVEL,
-  calculateHP,
-  calculateMP,
-  calculateDodge,
-  calculateCrit,
-  calculateSpeed
+  XP_PER_LEVEL
 } from './constants';
 
 /**
@@ -128,7 +123,7 @@ export async function addXP(userId: string, xpGain: number): Promise<any> {
   if (updateError) throw new Error(`Failed to add XP: ${updateError.message}`);
 
   return {
-    ...data,
+    ...updateData,
     ...derived,
     leveledUp: skillPointsGained > 0,
     skillPointsGained,
@@ -173,7 +168,7 @@ export async function addStat(userId: string, stat: 'strength' | 'agility' | 'in
   if (updateError) throw new Error(`Failed to add stat: ${updateError.message}`);
 
   return {
-    ...data,
+    ...updateData,
     ...derived,
   };
 }
@@ -217,5 +212,5 @@ export async function spendSkillPoints(userId: string, amount: number): Promise<
 
   if (updateError) throw new Error(`Failed to spend skill points: ${updateError.message}`);
 
-  return data;
+  return updateData;
 }

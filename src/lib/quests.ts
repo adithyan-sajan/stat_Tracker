@@ -1,175 +1,174 @@
-import { dbRun, dbAll } from './db';
+import { supabase, uploadPhoto } from './supabase'
+import { addXP, addStat } from './character'
+import { getRandomFriends } from './friends'
 
-const STAT_BY_CATEGORY: Record<string, string> = {
-  workout: 'strength',
-  study: 'intelligence',
-  other: 'strength', // default: small strength bump for any real-life action
-};
+/** Get active quests for a user (daily + one-time) */
+export async function getActiveQuests(userId: string) {
+  const { data: quests, error } = await supabase
+    .from('quests')
+    .select('*')
+    .eq('is_active', true)
+    .order('created_at', { ascending: true })
 
-const XP_PER_QUEST = 100;
-const STAT_GAIN_PER_QUEST = 5;
+  if (error) throw error
 
-export interface Quest {
-  id: string;
-  user_id: string;
-  type: 'daily' | 'one_time';
-  title: string;
-  description: string | null;
-  category: string;
-  xp_reward: number;
-  stat_reward: Record<string, number>;
-  is_active: boolean;
-  resets_at: string | null;
-  completed_at: string | null;
+  // Separate daily and one-time quests
+  const daily = quests?.filter(q => q.is_daily) || []
+  const oneTime = quests?.filter(q => !q.is_daily) || []
+
+  // Check which daily quests are completed today
+  const today = new Date().toISOString().split('T')[0]
+  
+  // Get completed quest logs for today
+  const { data: logs } = await supabase
+    .from('quest_log')
+    .select('quest_id, status, completed_at')
+    .eq('user_id', userId)
+    .gte('completed_at', today)
+
+  const completedQuestIds = new Set(
+    logs?.filter(l => l.status === 'verified').map(l => l.quest_id) || []
+  )
+
+  // Also check pending verifications
+  const pendingQuestIds = new Set(
+    logs?.filter(l => l.status === 'pending').map(l => l.quest_id) || []
+  )
+
+  return {
+    daily: daily.map(q => ({
+      ...q,
+      completed: completedQuestIds.has(q.id),
+      pendingVerification: pendingQuestIds.has(q.id),
+    })),
+    oneTime: oneTime.map(q => ({
+      ...q,
+      completed: completedQuestIds.has(q.id),
+      pendingVerification: pendingQuestIds.has(q.id),
+    })),
+  };
 }
 
-/** Seed starter quests for a new user */
-export async function seedStarterQuests(userId: string): Promise<void> {
-  const now = new Date();
-  const resetsAt = nextMidnight(now).toISOString();
+/** Submit quest proof (photo) for verification */
+export async function submitQuestProof(userId: string, questId: string, photoFile: File) {
+  // Upload photo to Supabase Storage
+  const photoUrl = await uploadPhoto(photoFile, userId)
 
-  const dailyQuests = [
-    { title: 'Do 20 pushups', category: 'workout' as const },
-    { title: 'Read 10 pages', category: 'study' as const },
-    { title: 'Walk 30 minutes', category: 'workout' as const },
-  ];
+  // Get quest details for reward
+  const { data: quest, error: questError } = await supabase
+    .from('quests')
+    .select('*')
+    .eq('id', questId)
+    .single()
 
-  const oneTimeQuests = [
-    { title: 'Complete your first quest', category: 'other' as const },
-    { title: 'Work out 3 days in a row', category: 'workout' as const },
-  ];
+  if (questError || !quest) throw questError
 
-  for (const q of dailyQuests) {
-    await dbRun(
-      `insert into quests (id, user_id, type, title, description, category, xp_reward, stat_reward, is_active, resets_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-      [
-        crypto.randomUUID(),
-        userId,
-        'daily',
-        q.title,
-        null,
-        q.category,
-        XP_PER_QUEST,
-        JSON.stringify({ [STAT_BY_CATEGORY[q.category]]: STAT_GAIN_PER_QUEST }),
-        resetsAt,
-      ]
-    );
+  // Get 3 random friends for verification
+  const friendIds = await getRandomFriends(userId, 3)
+
+  // Create quest log entry with proof
+  const { data: questLog, error: logError } = await supabase
+    .from('quest_log')
+    .insert({
+      user_id: userId,
+      quest_id: questId,
+      proof_url: photoUrl,
+      status: 'pending',
+      verification_count: 0,
+      required_verifications: 2,
+      verifier_ids: friendIds,
+    })
+    .select()
+    .single()
+
+  if (logError) throw logError
+
+  // Notify verifiers (in real app, this would be a push notification)
+  // For now, we just return the quest log
+  return { success: true, questLogId: questLog.id }
+}
+
+/** Verify a quest (called by friend verifiers) */
+export async function verifyQuest(userId: string, questLogId: string, approved: boolean) {
+  const { data: questLog, error } = await supabase
+    .from('quest_log')
+    .select('*, quests(*)')
+    .eq('id', questLogId)
+    .single()
+
+  if (error || !questLog) throw error
+
+  // Check if user is a verifier
+  if (!questLog.verifier_ids.includes(userId)) {
+    throw new Error('Not authorized to verify this quest')
   }
 
-  for (const q of oneTimeQuests) {
-    await dbRun(
-      `insert into quests (id, user_id, type, title, description, category, xp_reward, stat_reward, is_active, resets_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, 1, null)`,
-      [
-        crypto.randomUUID(),
-        userId,
-        'one_time',
-        q.title,
-        null,
-        q.category,
-        XP_PER_QUEST,
-        JSON.stringify({ [STAT_BY_CATEGORY[q.category]]: STAT_GAIN_PER_QUEST }),
-      ]
-    );
+  if (questLog.status !== 'pending') {
+    throw new Error('Quest already verified or rejected')
+  }
+
+  if (approved) {
+    // Increment verification count
+    const newCount = questLog.verification_count + 1
+    const isVerified = newCount >= questLog.required_verifications
+
+    const { error: updateError } = await supabase
+      .from('quest_log')
+      .update({
+        verification_count: newCount,
+        status: isVerified ? 'verified' : 'pending',
+        verified_at: isVerified ? new Date().toISOString() : null,
+      })
+      .eq('id', questLogId)
+
+    if (updateError) throw updateError
+
+    if (isVerified) {
+      // Grant XP and stat reward
+      const quest = questLog.quests
+      await addXP(questLog.user_id, quest.xp_reward)
+      await addStat(questLog.user_id, quest.stat_reward, quest.stat_reward_amount)
+
+      // Check for level up
+      // (handled in addXP)
+    }
+
+    return { success: true, verified: isVerified }
+  } else {
+    // Reject the quest
+    const { error: updateError } = await supabase
+      .from('quest_log')
+      .update({
+        status: 'rejected',
+        verified_at: new Date().toISOString(),
+      })
+      .eq('id', questLogId)
+
+    if (updateError) throw updateError
+
+    return { success: true, verified: false }
   }
 }
 
-function nextMidnight(date: Date): Date {
-  const next = new Date(date);
-  next.setDate(next.getDate() + 1);
-  next.setHours(0, 0, 0, 0);
-  return next;
-}
+/** Check for expired quest verifications (24h timeout) */
+export async function checkQuestTimeouts() {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
 
-export async function getActiveQuests(userId: string): Promise<Quest[]> {
-  const now = new Date();
+  const { data: expiredLogs } = await supabase
+    .from('quest_log')
+    .select('id, user_id, quest_id')
+    .eq('status', 'pending')
+    .lt('created_at', cutoff)
 
-  // Reset any daily quests whose resets_at is in the past
-  await dbRun(
-    `update quests
-     set completed_at = null, resets_at = ?, updated_at = ?
-     where type = 'daily' and user_id = ? and (completed_at is not null or resets_at < ?)`,
-    [nextMidnight(now).toISOString(), now.toISOString(), userId, now.toISOString()]
-  );
+  let expiredCount = 0
 
-  const rows = await dbAll(
-    `select * from quests where user_id = ? and is_active = 1 order by type desc, created_at asc`,
-    [userId]
-  );
-
-  return rows.map((r) => ({
-    id: r.id,
-    user_id: r.user_id,
-    type: r.type as 'daily' | 'one_time',
-    title: r.title,
-    description: r.description,
-    category: r.category,
-    xp_reward: r.xp_reward,
-    stat_reward: typeof r.stat_reward === 'string' ? JSON.parse(r.stat_reward) : r.stat_reward,
-    is_active: r.is_active === 1,
-    resets_at: r.resets_at,
-    completed_at: r.completed_at,
-  }));
-}
-
-/** Complete a quest — idempotent via quest_log dedupe. Returns whether XP was actually awarded. */
-export async function completeQuest(userId: string, questId: string): Promise<{ awarded: boolean }> {
-  // Idempotency: check if already completed
-  const existing = await dbAll(
-    'select * from quest_log where quest_id = ? and user_id = ?',
-    [questId, userId]
-  );
-  if (existing.length > 0) {
-    return { awarded: false };
+  for (const log of expiredLogs || []) {
+    await supabase
+      .from('quest_log')
+      .update({ status: 'rejected', verified_at: new Date().toISOString() })
+      .eq('id', log.id)
+    expiredCount++
   }
 
-  const questRow = await dbAll('select * from quests where id = ? and user_id = ?', [questId, userId]);
-  if (questRow.length === 0) return { awarded: false };
-  const quest = questRow[0];
-
-  const logId = crypto.randomUUID();
-  const now = new Date().toISOString();
-
-  const statReward: Record<string, number> =
-    typeof quest.stat_reward === 'string' ? JSON.parse(quest.stat_reward) : quest.stat_reward;
-
-  // Insert quest_log locally
-  await dbRun(
-    `insert into quest_log (id, user_id, quest_id, completed_at, xp_awarded, stats_awarded, device_id)
-     values (?, ?, ?, ?, ?, ?, ?)`,
-    [logId, userId, questId, now, quest.xp_reward, JSON.stringify(statReward), 'device-local']
-  );
-
-  // Mark quest completed
-  const resetsAt = quest.type === 'daily' ? nextMidnight(new Date()).toISOString() : null;
-  await dbRun(
-    `update quests set completed_at = ?, resets_at = ?, updated_at = ? where id = ?`,
-    [now, resetsAt, now, questId]
-  );
-
-  // Award XP and stats via character lib (additive, local-first)
-  const { awardXP } = await import('./character');
-  await awardXP(userId, quest.xp_reward, statReward);
-
-  // Enqueue sync operation (idempotent by logId)
-  await dbRun(
-    `insert into sync_queue (id, operation, table, record_id, payload, sync_status, attempts)
-     values (?, 'insert', 'quest_log', ?, ?, 'pending', 0)
-     on conflict(id) do nothing`,
-    [logId, questId, JSON.stringify({ quest_id: questId, xp_awarded: quest.xp_reward, stats_awarded: statReward, completed_at: now })]
-  );
-
-  return { awarded: true };
-}
-
-/** Reset daily quests at midnight local time. Call on app open. */
-export async function resetDailyQuests(userId: string): Promise<void> {
-  const now = new Date();
-  await dbRun(
-    `update quests
-     set completed_at = null, resets_at = ?, updated_at = ?
-     where type = 'daily' and user_id = ? and completed_at is not null`,
-    [nextMidnight(now).toISOString(), now.toISOString(), userId]
-  );
+  return { expiredCount };
 }
